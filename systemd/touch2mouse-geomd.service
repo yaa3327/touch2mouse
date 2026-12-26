@@ -1,0 +1,13 @@
+[Unit]
+Description=touch2mouse pad geometry service (D-Bus org.t2m.Pad3)
+
+[Service]
+Type=simple
+Environment=XDG_RUNTIME_DIR=%t
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+ExecStart=/usr/bin/python3 /usr/local/bin/touch2mouse-pad-geomd.py
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target
