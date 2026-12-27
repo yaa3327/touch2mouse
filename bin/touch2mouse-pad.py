@@ -374,6 +374,7 @@ class Pad(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMinimumSize(MIN_W, MIN_H)
         self.m = mouse
+        self._ticked = False
         self.mvx = 0.0
         self.mvy = 0.0
         self.sens = read_sens()
@@ -605,8 +606,12 @@ class Pad(QWidget):
             pass
         on = read_state() == "on" or read_mode() in ("pad", "abs")
         if on != self.pad_on:
+            was_on = self.pad_on
             self.pad_on = on
             dbg("pad_on=%s" % on)
+            if on and not was_on and self._ticked:
+                # 刚被启用（设置面板/脚本路径）：指针多半压在托盘图标上，收回正中
+                self._recenter_pointer()
             self.update()
             self._update_tray_tip()
         if mv != self.mode_visible:
@@ -622,6 +627,7 @@ class Pad(QWidget):
             dbg("lock=%s" % locked)
             self.was_locked = locked
         self._apply_vis()
+        self._ticked = True
 
     def _query_locked(self):
         """锁屏状态。返回 True/False/None（None=这次没读到，保持原值）。
@@ -1081,7 +1087,10 @@ class Pad(QWidget):
         # 托盘菜单只留「设置…」：长按/右键点它即进设置面板
         tray_menu = QMenu()
         a_set = QAction("设置…", tray_menu)
-        a_set.triggered.connect(self.open_settings)
+        def _settings_from_menu():
+            self._dismiss_tray_popup()
+            self.open_settings()
+        a_set.triggered.connect(_settings_from_menu)
         tray_menu.addAction(a_set)
 
         self.tray.setContextMenu(tray_menu)
@@ -1112,10 +1121,40 @@ class Pad(QWidget):
         # Qt6 经 DBus 送来的 reason 是 int，不能直接和枚举比较
         r = int(getattr(reason, "value", reason))
         if r in (1, 2, 4):          # Context / DoubleClick / MiddleClick -> 设置
+            self._dismiss_tray_popup()
             self.open_settings()
             return
         if r == 3:                  # Trigger -> 启用/禁用
             self.toggle_enabled()
+            self._dismiss_tray_popup()
+
+    def _dismiss_tray_popup(self):
+        """点完托盘图标抬手后指针还压在图标上，Plasma 的悬停提示就一直挂着不消失
+        （画面右下角留一条「触摸鼠标：已禁用｜单击切换」）。这里先清空提示文字，
+        再把指针挪开 72/48 像素让 Plasma 重新判定悬停，1.5 秒后把提示改回来。"""
+        try:
+            self.tray.setToolTip("")
+        except Exception:
+            pass
+        self._recenter_pointer()
+        QTimer.singleShot(1500, self._update_tray_tip)
+
+    def _recenter_pointer(self):
+        """把指针收回屏幕正中。
+
+        相对注入不知道当前坐标，所以先把指针硬顶到左上角（越界会被合成器钳在
+        边角），再精确推半屏——结果与起点无关。点完托盘图标后指针留在图标上，
+        Plasma 的悬停提示就一直挂着，看着像“鼠标隐藏了”，实际是没移动过。"""
+        try:
+            sw, sh = [int(v) for v in read_conf("SCREEN", "1440x900").lower().split("x")]
+        except Exception:
+            sw, sh = 1440, 900
+        try:
+            self.m.rel(-5000.0, -5000.0)      # 顶到左上角（越界被钳住）
+        except Exception:
+            return
+        # 必须隔一帧再推：同一次 flush 里两个 rel 会被合成器合并成净位移
+        QTimer.singleShot(60, lambda: self.m.rel(sw / 2.0, sh / 2.0))
 
     def _last_mode(self):
         try:
