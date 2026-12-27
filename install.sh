@@ -19,7 +19,8 @@ echo "==> 安装到 $PREFIX，目标用户 $TARGET_USER"
 install -d "$PREFIX/bin" "$PREFIX/share/touch2mouse"
 for f in touch2mouse.py touch2mouse-pad.py touch2mouse-pad-run.sh \
          touch2mouse-pad-geomd.py touch2mouse-abs.py touch2mouse-set.sh \
-         touch2mouse-run.sh touch2mouse-settings.py touch2mouse-menu.sh; do
+         touch2mouse-run.sh touch2mouse-settings.py touch2mouse-menu.sh \
+         touch2mouse-touchd.py; do
     install -m 755 "$SRC/bin/$f" "$PREFIX/bin/$f"
 done
 install -m 644 "$SRC/share/touch2mouse-pad-kwin.js" "$PREFIX/share/touch2mouse/"
@@ -35,14 +36,21 @@ if [ ! -f /etc/touch2mouse.conf ]; then
         esac
     done
     [ -n "$DEV" ] || DEV=/dev/input/event0
-    sed "s|^DEV=.*|DEV=$DEV|" "$SRC/etc/touch2mouse.conf" > /etc/touch2mouse.conf
+    SCREEN=$(runuser -u "$TARGET_USER" -- env XDG_RUNTIME_DIR=/run/user/$TARGET_UID \
+             XDG_SESSION_TYPE=wayland kscreen-doctor -o 2>/dev/null \
+             | sed -n 's/.*current mode size: \([0-9]*x[0-9]*\).*/\1/p' | head -1)
+    [ -n "$SCREEN" ] || SCREEN=1920x1080
+    sed -e "s|^DEV=.*|DEV=$DEV|" -e "s|^SCREEN=.*|SCREEN=$SCREEN|" \
+        "$SRC/etc/touch2mouse.conf" > /etc/touch2mouse.conf
     chmod 644 /etc/touch2mouse.conf
     NEWCONF=1
-    echo "    触摸设备: $DEV"
+    echo "    触摸设备: $DEV，屏幕: $SCREEN"
 fi
 
 # 3) systemd 单元
 install -m 644 "$SRC/systemd/touch2mouse.service" /etc/systemd/system/touch2mouse.service
+install -m 644 "$SRC/systemd/touch2mouse-abs.service" /etc/systemd/system/touch2mouse-abs.service
+install -m 644 "$SRC/systemd/touch2mouse-touchd.service" /etc/systemd/system/touch2mouse-touchd.service
 install -d /etc/systemd/user
 install -m 644 "$SRC/systemd/touch2mouse-pad.service" /etc/systemd/user/touch2mouse-pad.service
 install -m 644 "$SRC/systemd/touch2mouse-geomd.service" /etc/systemd/user/touch2mouse-geomd.service
@@ -50,6 +58,8 @@ install -m 644 "$SRC/systemd/touch2mouse-geomd.service" /etc/systemd/user/touch2
 # 单元里写死的是装到 /usr/local 的路径，换 PREFIX 时同步改
 if [ "$PREFIX" != "/usr/local" ]; then
     sed -i "s|/usr/local/bin|$PREFIX/bin|g" /etc/systemd/system/touch2mouse.service \
+        /etc/systemd/system/touch2mouse-abs.service \
+        /etc/systemd/system/touch2mouse-touchd.service \
         /etc/systemd/user/touch2mouse-pad.service
 fi
 
@@ -65,6 +75,9 @@ visudo -cf /etc/sudoers.d/touch2mouse >/dev/null || { echo "sudoers 校验失败
 systemctl daemon-reload
 systemctl stop touch2mouse.service 2>/dev/null || true
 systemctl enable touch2mouse.service >/dev/null 2>&1 || true
+# 独占转发守护与绝对坐标辅助常驻：是否真抓触摸由小窗的 padlive 决定
+systemctl enable --now touch2mouse-touchd.service >/dev/null 2>&1 || true
+systemctl enable --now touch2mouse-abs.service >/dev/null 2>&1 || true
 
 XDG_RUNTIME_DIR=/run/user/$TARGET_UID
 if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
@@ -79,5 +92,5 @@ else
     echo "==> 当前没有图形会话，下次登录后用户级服务会自动启动"
 fi
 
-[ "$NEWCONF" = "1" ] && echo "==> 已生成 /etc/touch2mouse.conf，可按屏调整 TRANSFORM/SENS"
-echo "==> 完成。托盘图标在屏幕右下角：单击显示/隐藏，长按（或右键）切模式。"
+[ "$NEWCONF" = "1" ] && echo "==> 已生成 /etc/touch2mouse.conf（DEV/SCREEN 已自动填），按屏需要可再调 TRANSFORM/SENS"
+echo "==> 完成。托盘图标常驻：单击启用/禁用，右键（或长按）进设置。"

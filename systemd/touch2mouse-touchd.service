@@ -1,0 +1,13 @@
+[Unit]
+Description=触摸屏独占转发（触控板小窗模式）
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/touch2mouse-touchd.py
+Restart=on-failure
+RestartSec=2
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

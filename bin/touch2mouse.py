@@ -5,8 +5,10 @@
 #   pad —— 触控板：手指相对移动指针，轻点=左键，按住=拖选，双指=滚动/右键
 import argparse
 import fcntl
+import gc
 import os
 import select
+import subprocess
 import struct
 import time
 
@@ -29,6 +31,8 @@ UI_DEV_SETUP = 0x405C5503
 UI_ABS_SETUP = 0x401C5504
 INPUT_EVENT = struct.Struct("llHHi")
 ABS_MAX = 32767
+gc.disable()      # 关掉周期性 GC 停顿，只靠引用计数
+EVIOCGRAB = 0x40044590     # 独占设备：触摸不再传给系统
 
 # 停住这么久之后才允许“按住左键拖”：到点只进入待命，真移动了才按下
 CLICK_DELAY = 0.26
@@ -81,15 +85,23 @@ def move_to(fd, u, v):
     syn(fd)
 
 
+REL_ACC = [0.0, 0.0]      # 亚像素余量：慢速移动不会被取整吞掉
+
+
 def move_rel(fd, dx, dy):
-    dx = int(round(dx))
-    dy = int(round(dy))
-    if dx:
-        emit(fd, EV_REL, REL_X, dx)
-    if dy:
-        emit(fd, EV_REL, REL_Y, dy)
-    if dx or dy:
-        syn(fd)
+    REL_ACC[0] += dx
+    REL_ACC[1] += dy
+    ix = int(round(REL_ACC[0]))
+    iy = int(round(REL_ACC[1]))
+    if not ix and not iy:
+        return
+    REL_ACC[0] -= ix
+    REL_ACC[1] -= iy
+    if ix:
+        emit(fd, EV_REL, REL_X, ix)
+    if iy:
+        emit(fd, EV_REL, REL_Y, iy)
+    syn(fd)
 
 
 def wheel(fd, steps):
@@ -134,6 +146,14 @@ def abs_range(fd, code, default):
 class Daemon:
     def __init__(self, dev, mode, sens, tmode, w, h, pad_area=None):
         self.ifd = os.open(dev, os.O_RDONLY)
+        self.grabbed = False
+        if mode in ("pad", "abs"):
+            try:
+                fcntl.ioctl(self.ifd, EVIOCGRAB, 1)
+                self.grabbed = True
+                print("touch2mouse: 已独占触摸屏，触摸不再传给系统", flush=True)
+            except Exception as e:
+                print("touch2mouse: 独占触摸屏失败 %s" % e, flush=True)
         self.mode = mode
         self.sens = sens
         self.tmode = tmode
@@ -147,6 +167,8 @@ class Daemon:
         self.slot = 0
         self.prev_n = 0
         self.left_down = False
+        self.mvx = 0.0
+        self.mvy = 0.0
         self.pending = False
         self.pending_pos = (0.5, 0.5)
         self.pending_deadline = 0.0
@@ -307,9 +329,23 @@ class Daemon:
             self.last_x, self.last_y = first["x"], first["y"]
             rx = dy * PAD_SCALE * self.sens
             ry = -dx * PAD_SCALE * self.sens
-            move_rel(self.mfd, rx, ry)
+            self.mvx += rx
+            self.mvy += ry
             if self.pending and self.moved(first) > MOVE_TOLERANCE:
                 self.pending = False
+
+    def flush_move(self):
+        """每 8ms 吐剩余位移的 45%，触摸只有 ~40Hz 也不会一蹿一蹿。"""
+        tx, ty = self.mvx, self.mvy
+        if abs(tx) < 0.8 and abs(ty) < 0.8:
+            self.mvx = self.mvy = 0.0
+            if tx or ty:
+                move_rel(self.mfd, tx, ty)
+            return False
+        move_rel(self.mfd, tx * 0.5, ty * 0.5)
+        self.mvx -= tx * 0.5
+        self.mvy -= ty * 0.5
+        return True
 
     def tick(self):
         if self.armed or not self.pending or time.monotonic() < self.pending_deadline:
@@ -322,15 +358,27 @@ class Daemon:
         print("touch2mouse: ready mode=%s sens=%.2f transform=%s pad_area=%s"
               % (self.mode, self.sens, self.tmode, self.pad_area or "全屏"),
               flush=True)
+        next_flush = 0.0
         while True:
+            now = time.monotonic()
             timeout = None
             if self.pending and not self.armed:    # 待命之后不再等这个超时，否则 select 会空转烧 CPU
-                timeout = max(0.0, self.pending_deadline - time.monotonic())
+                timeout = max(0.0, self.pending_deadline - now)
+            if self.mvx or self.mvy:
+                mt = max(0.0, next_flush - now)
+                timeout = mt if timeout is None else min(timeout, mt)
             r, _, _ = select.select([self.ifd], [], [], timeout)
             if r:
                 self.read_events()
             else:
                 self.tick()
+            now = time.monotonic()
+            if self.mvx or self.mvy:
+                if now >= next_flush:
+                    self.flush_move()
+                    next_flush = now + 0.006
+            else:
+                next_flush = now
 
 
 def parse_area(text):

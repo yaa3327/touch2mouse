@@ -1,0 +1,14 @@
+[Unit]
+Description=touch2mouse absolute touch coordinate helper
+After=graphical.target
+
+[Service]
+Type=simple
+RuntimeDirectory=touch2mouse
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 /usr/local/bin/touch2mouse-abs.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,5 @@
 [Unit]
-Description=Touch to mouse bridge (full screen / direct pointing mode)
+Description=Touch to mouse bridge (touch2mouse engine)
 After=graphical.target
 
 [Service]

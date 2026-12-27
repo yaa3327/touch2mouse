@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # 桌面触控板小窗：一个可拖动、可改大小的触控板，带左右键
-# 单指滑动=移动指针，轻点=左键，按住拖动=按住左键拖选，双指上下=滚动，双指轻点=右键
+# 单指滑动=移动指针；按住「左键/右键」按钮才是按下，抬手才抬起，按住时滑动=拖选/拖动；双指上下=滚动
 import fcntl
+import gc
 import json
 import os
 import struct
@@ -17,6 +18,10 @@ from PyQt6.QtGui import (QAction, QActionGroup, QColor, QCursor, QFont,
                          QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                          QPolygonF, QRegion)
 from PyQt6.QtWidgets import (QApplication, QMenu, QSystemTrayIcon, QWidget)
+from PyQt6.QtGui import QEventPoint
+
+gc.disable()      # 关掉周期性 GC 停顿
+gc.freeze()
 
 EV_SYN, EV_KEY, EV_REL = 0, 1, 2
 REL_X, REL_Y, REL_HWHEEL, REL_WHEEL = 0, 1, 6, 8
@@ -42,9 +47,12 @@ DRAG_START = 18.0
 TAP_MAX = 18.0
 
 CONF = "/etc/touch2mouse.conf"
+LAST_MODE_FILE = os.path.expanduser("~/.config/touch2mouse.lastmode")
 GEO = os.path.expanduser("~/.config/touch2mouse-pad.json")
 GEOM_FILE = "/tmp/touch2mouse-pad.geom"
 HIDE_FILE = "/tmp/touch2mouse-pad.hide"
+TOUCH_FIFO = "/run/touch2mouse/touch"   # 独占触摸时，触摸点从这里进来
+TOUCH_LIVE = "/run/touch2mouse/padlive"  # 1=要求独占触摸屏，0=交还系统
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 
@@ -112,6 +120,8 @@ class Mouse:
         fcntl.ioctl(fd, UI_DEV_CREATE)
         time.sleep(0.4)
         self.fd = fd
+        self.accx = 0.0        # 亚像素余量
+        self.accy = 0.0
 
     def _e(self, etype, code, value):
         os.write(self.fd, INPUT_EVENT.pack(0, 0, etype, code, value))
@@ -120,13 +130,19 @@ class Mouse:
         self._e(EV_SYN, 0, 0)
 
     def rel(self, dx, dy):
-        dx, dy = int(round(dx)), int(round(dy))
-        if dx:
-            self._e(EV_REL, REL_X, dx)
-        if dy:
-            self._e(EV_REL, REL_Y, dy)
-        if dx or dy:
-            self._syn()
+        self.accx += dx
+        self.accy += dy
+        ix = int(round(self.accx))
+        iy = int(round(self.accy))
+        if not ix and not iy:
+            return
+        self.accx -= ix
+        self.accy -= iy
+        if ix:
+            self._e(EV_REL, REL_X, ix)
+        if iy:
+            self._e(EV_REL, REL_Y, iy)
+        self._syn()
 
     def wheel(self, steps, horiz=False):
         code = REL_HWHEEL if horiz else REL_WHEEL
@@ -147,6 +163,36 @@ class Mouse:
         self.release(code)
 
 
+class _TP:
+    """把 FIFO 里的触摸点包成 QEventPoint 的样子，直接喂给原有的分区逻辑。"""
+    __slots__ = ("_id", "_p", "_g")
+
+    def __init__(self, pid, local, glob):
+        self._id = pid
+        self._p = local
+        self._g = glob
+
+    def id(self):
+        return self._id
+
+    def position(self):
+        return self._p
+
+    def globalPosition(self):
+        return self._g
+
+
+def read_conf(key, default=""):
+    try:
+        with open(CONF) as f:
+            for line in f:
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    return default
+
+
 def read_mode():
     """当前模式：off=小窗 / pad=全屏触控板 / abs=直指。全屏、直指时小窗自动隐身。"""
     try:
@@ -157,6 +203,20 @@ def read_mode():
     except Exception:
         pass
     return "off"
+
+
+STATE_FILE = os.path.expanduser("~/.config/touch2mouse.state")
+
+
+def read_state():
+    """on=小窗模拟启用 / off=禁用（纯触摸，不做任何模拟）"""
+    try:
+        v = open(STATE_FILE).read().strip()
+        if v in ("on", "off"):
+            return v
+    except Exception:
+        pass
+    return "on"
 
 
 def read_sens(default=1.6):
@@ -176,7 +236,7 @@ class ModeSheet(QWidget):
     （长按有时被当成单击），这里自己画、自己收触摸，跟小窗一样稳。
     """
 
-    ROWS = (("box", "触控板小窗"), ("pad", "全屏触控板"),
+    ROWS = (("box", "触控板"), ("pad", "全屏触控板"),
             ("abs", "直指模式"), ("off", "关闭（普通触摸）"))
     PAD = 12
     ROW_H = 58
@@ -303,6 +363,7 @@ class Pad(QWidget):
 
     def __init__(self, mouse):
         super().__init__()
+        self.pad_on = read_state() == "on"      # 禁用时小窗隐藏且不注入指针
         self.setWindowTitle("触控板")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint
                             | Qt.WindowType.WindowStaysOnTopHint
@@ -313,6 +374,8 @@ class Pad(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMinimumSize(MIN_W, MIN_H)
         self.m = mouse
+        self.mvx = 0.0
+        self.mvy = 0.0
         self.sens = read_sens()
         self.hi = None
         self.zone = None
@@ -335,7 +398,8 @@ class Pad(QWidget):
         self.drag_hold = False
         self.user_hidden = False
         self.soft_hidden = False
-        self.mode_visible = read_mode() not in ("pad", "abs")        # 软隐藏：透明度 0 + 输入区域清空，窗口不销毁
+        self.mode_visible = read_mode() not in ("pad", "abs")
+        # 软隐藏：透明度 0 + 输入区域清空，窗口不销毁
         self.reveal_pending = True      # 启动后等 KWin 摆好位置再露面，避免先闪在屏幕中间
         self.alpha = 90
         self.scroll_unit = 18.0
@@ -354,6 +418,10 @@ class Pad(QWidget):
         self.drag_timer = QTimer(self)
         self.drag_timer.setInterval(16)
         self.drag_timer.timeout.connect(self.on_drag_tick)
+        # 指针输出节流：触摸事件常常一阵一阵来，按 8ms 均匀吐，避免一顿一顿
+        self.mv_timer = QTimer(self)
+        self.mv_timer.setInterval(8)
+        self.mv_timer.timeout.connect(self._flush_move)
 
         # 右侧滚动滑块：松手回中
         self.sl_off = 0.0
@@ -393,7 +461,8 @@ class Pad(QWidget):
 
     def _apply_vis(self):
         vis = ((not self.locked) and (not self.user_hidden)
-               and (not self.reveal_pending) and self.mode_visible)
+               and (not self.reveal_pending) and self.mode_visible
+               and self.pad_on)
         self._set_soft_hidden(not vis)
 
     def _on_kwin_ready(self, ok):
@@ -527,10 +596,23 @@ class Pad(QWidget):
             pass
 
     def on_tick(self):
-        mv = read_mode() not in ("pad", "abs")     # 全屏/直指时小窗隐身，切回来不用重启进程
+        mv = read_mode() not in ("pad", "abs")
+        self._ext_update(mv)     # 全屏/直指时小窗隐身，切回来不用重启进程
+        try:
+            with open(TOUCH_LIVE, "w") as f:
+                f.write("1" if getattr(self, "ext_on", False) else "0")
+        except Exception:
+            pass
+        on = read_state() == "on" or read_mode() in ("pad", "abs")
+        if on != self.pad_on:
+            self.pad_on = on
+            dbg("pad_on=%s" % on)
+            self.update()
+            self._update_tray_tip()
         if mv != self.mode_visible:
             self.mode_visible = mv
             dbg("mode_visible=%s" % mv)
+            self._update_tray_tip()
         self.sens = read_sens()
         self._load_alpha()
         self._load_scroll()
@@ -613,202 +695,354 @@ class Pad(QWidget):
 
     def _reset(self):
         self.drag_timer.stop()
+        for code, v in list(getattr(self, "held", {}).items()):
+            if v:
+                try:
+                    self.m.release(code)
+                except Exception:
+                    pass
+        self.held = {}
+        self.tp = {}
         self.zone = None
-        self.pressed = False
-        self.drag_hold = False
         self.dist = 0.0
         self.hi = None
         self.update()
 
-    def _arm_drag(self):
-        """手指先原地停住一小会儿，才允许「按住左键拖选」；
-        单纯滑动只是移指针，绝不按下左键（以前滑 18px 就按下，手感像一直按着左键）。"""
-        if self.zone == "BODY" and not self.pressed and self.dist <= 8.0:
-            self.drag_hold = True
-            dbg("drag_hold armed")
-
-    def event(self, e):
-        t = e.type()
-        if t == e.Type.TouchBegin:
-            self.on_begin(e.points())
-            return True
-        if t == e.Type.TouchUpdate:
-            self.on_update(e.points())
-            return True
-        if t == e.Type.TouchEnd:
-            self.on_end(e.points())
-            return True
-        if t == e.Type.TouchCancel:
-            if self.pressed:
-                self.m.release(BTN_LEFT)
-            self._reset()
-            return True
-        return super().event(e)
-
-    def on_begin(self, pts):
-        n = len(pts)
-        self.t0 = time.time()
-        self.dist = 0.0
-        self.pressed = False
-        if n >= 2:
-            self.zone = "TWO"
-            self.two_last = self._centroid(pts)
-            self.two_v = self.two_h = 0.0
-            self.two_move = 0.0
-            self.hi = None
+    def _pt_new(self, pt):
+        pos = pt.position()
+        z = self._zone_at(pos)
+        st = {"zone": z, "last": QPointF(pos), "dist": 0.0,
+              "t0": time.time(), "dx": 0.0, "dy": 0.0}
+        self.tp[pt.id()] = st
+        if z in ("L", "R"):
+            code = BTN_LEFT if z == "L" else BTN_RIGHT
+            st["code"] = code
+            if not self.held.get(code):
+                self.held[code] = True
+                self.m.press(code)          # 按住即按下，抬手才抬起 -> 能拖选/框选
+            self.hi = z
             self.update()
-        elif n == 1:
-            p = pts[0].position()
-            self.anchor = p
-            self.last = p
-            self.start_local = p
-            self.gp0 = pts[0].globalPosition()
+        elif z == "CFG":
+            self.hi = "CFG"
+            self.update()
+        elif z == "SCROLL":
+            self.spring.stop()
+            st["sl_last"] = pos.y()
+            self.sl_acc = 0.0
+        elif z in ("HEAD", "GRIP"):
+            self.zone = z
+            st["anchor_geom"] = QRect(self.dgeom)
+            st["gp0"] = pt.globalPosition()
             self.anchor_geom = QRect(self.dgeom)
-            self.zone = self._zone_at(p)
-            dbg("begin zone=%s p=(%.0f,%.0f) gp=(%.0f,%.0f)"
-                % (self.zone, p.x(), p.y(), self.gp0.x(), self.gp0.y()))
-            if self.zone in ("L", "R"):
-                self.hi = self.zone
-                self.update()
-            elif self.zone == "CFG":
-                self.hi = "CFG"
-                self.update()
-            elif self.zone == "SCROLL":
-                self.spring.stop()
-                self.sl_last = p.y()
-                self.sl_acc = 0.0
-                self.update()
-            elif self.zone == "HEAD" or self.zone == "GRIP":
-                self.drag_ref = None
-                self.drag_miss = 0
-                self.drag_timer.start()
-            elif self.zone == "BODY":
-                self.drag_hold = False
-                QTimer.singleShot(260, self._arm_drag)
-        else:
-            dbg("begin n=%d" % n)
+            self.drag_ref = None
+            self.drag_miss = 0
+            self.drag_timer.start()
+        dbg("t%d begin zone=%s p=(%.0f,%.0f)" % (pt.id(), z, pos.x(), pos.y()))
 
-    def _centroid(self, pts):
-        x = sum(p.position().x() for p in pts) / len(pts)
-        y = sum(p.position().y() for p in pts) / len(pts)
-        return QPointF(x, y)
-
-    def on_update(self, pts):
-        n = len(pts)
-        if self.zone == "TWO" or n >= 2:
-            if n < 2:
-                return
-            self.zone = "TWO"
-            c = self._centroid(pts)
-            dx = c.x() - self.two_last.x()
-            dy = c.y() - self.two_last.y()
-            self.two_last = c
-            self.two_move += abs(dx) + abs(dy)
-            self.two_v += dy
-            self.two_h += dx
-            while abs(self.two_v) >= self.two_unit:
-                step = int(self.two_v / self.two_unit)
-                self.two_v -= step * self.two_unit
-                self.m.wheel(-step)
-            while abs(self.two_h) >= self.two_unit:
-                step = int(self.two_h / self.two_unit)
-                self.two_h -= step * self.two_unit
-                self.m.wheel(step, True)
+    def _pt_move(self, pt):
+        st = self.tp.get(pt.id())
+        if not st:
             return
-        if n != 1 or self.zone is None:
-            return
-        p = pts[0].position()
-        dx = p.x() - self.last.x()
-        dy = p.y() - self.last.y()
-        self.last = p
-        self.dist += abs(dx) + abs(dy)
-        if self.zone == "HEAD":
+        pos = pt.position()
+        z = st["zone"]
+        dx = pos.x() - st["last"].x()
+        dy = pos.y() - st["last"].y()
+        st["dist"] += abs(dx) + abs(dy)
+        st["last"] = QPointF(pos)
+        if z == "BODY":
+            st["dx"] += dx
+            st["dy"] += dy
+        elif z in ("HEAD", "GRIP"):
             if self.drag_timer.isActive():
-                return          # 由绝对坐标定时器驱动，避免两套基准打架
-            # 兜底：没有绝对坐标源时退回触点全局坐标
-            gp = pts[0].globalPosition()
-            self.dgeom.moveTo(self.anchor_geom.topLeft() + (gp - self.gp0).toPoint())
+                return                  # 由绝对坐标定时器驱动，避免两套基准打架
+            gp = pt.globalPosition()
+            d = (gp - st["gp0"]).toPoint()
+            if z == "HEAD":
+                self.dgeom.moveTo(st["anchor_geom"].topLeft() + d)
+            else:
+                self.dgeom.setWidth(max(MIN_W, st["anchor_geom"].width() + d.x()))
+                self.dgeom.setHeight(max(MIN_H, st["anchor_geom"].height() + d.y()))
             self.setGeometry(self.dgeom)
             self.push_geom()
-            dbg("head gp=(%.0f,%.0f) -> %s" % (gp.x(), gp.y(), self.geom_str()))
-        elif self.zone == "GRIP":
-            if self.drag_timer.isActive():
-                return
-            gp = pts[0].globalPosition()
-            d = (gp - self.gp0).toPoint()
-            self.dgeom.setWidth(max(MIN_W, self.anchor_geom.width() + d.x()))
-            self.dgeom.setHeight(max(MIN_H, self.anchor_geom.height() + d.y()))
-            self.setGeometry(self.dgeom)
-            self.push_geom()
-        elif self.zone == "BODY":
-            if dx or dy:
-                self.m.rel(dx * self.sens, dy * self.sens)
-            if self.drag_hold and not self.pressed:
-                self.m.press(BTN_LEFT)
-                self.pressed = True
-                dbg("drag press after hold")
-        elif self.zone == "SCROLL":
-            dy = p.y() - self.sl_last
-            self.sl_last = p.y()
+        elif z == "SCROLL":
+            st["sl_last"] = pos.y()
             travel = self._lane_travel()
-            self.sl_off += dy
-            if self.sl_off > travel:
-                self.sl_off = travel
-            elif self.sl_off < -travel:
-                self.sl_off = -travel
+            self.sl_off = max(-travel, min(travel, self.sl_off + dy))
             self.sl_acc += dy
             while abs(self.sl_acc) >= self.scroll_unit:
                 step = int(self.sl_acc / self.scroll_unit)
                 self.sl_acc -= step * self.scroll_unit
                 self.m.wheel(-step)
             self.update()
-            dbg("scroll dy=%.0f off=%.1f" % (dy, self.sl_off))
 
-    def on_end(self, pts):
-        dt = time.time() - self.t0
-        z = self.zone
-        if z == "TWO":
-            if dt < 0.35 and self.two_move < 24:
-                self.m.click(BTN_RIGHT)
-        elif z in ("L", "R"):
-            if self.dist < 40:
-                self.m.click(BTN_LEFT if z == "L" else BTN_RIGHT)
+    def _pt_end(self, pid):
+        st = self.tp.pop(pid, None)
+        if not st:
+            return
+        z = st["zone"]
+        dt = time.time() - st["t0"]
+        if z in ("L", "R"):
+            code = st.get("code", BTN_LEFT)
+            still = any(x.get("code") == code for x in self.tp.values())
+            if not still and self.held.get(code):
+                self.held[code] = False
+                if code == BTN_LEFT:
+                    self.m.release(code)
+                else:
+                    self.m.release(code)
+            self.hi = None
+            self.update()
         elif z == "CFG":
-            if self.dist < 40:
-                self._open_menu()
+            self.hi = None
+            self.update()
+            if st["dist"] < 40:
+                self.open_settings()      # 齿轮 = 打开设置面板
         elif z == "HEAD":
-            # 标题栏长按 0.6s（不动）= 弹模式选择面板；轻拖仍是移动窗口
-            if self.dist < DRAG_START and dt >= 0.6:
-                self._popup_menu()
-        elif z == "SCROLL":
-            self.spring.start()      # 松手回中
-        elif z == "BODY":
-            if self.pressed:
-                self.m.release(BTN_LEFT)
-            elif self.dist < TAP_MAX:
-                self.m.click(BTN_LEFT)
-        if z in ("HEAD", "GRIP"):
+            self.zone = None
+            self.drag_timer.stop()
             self._save_geo()
-        dbg("end zone=%s dist=%.0f dt=%.2f pressed=%s" % (z, self.dist, dt, self.pressed))
-        self._reset()
+            if st["dist"] < DRAG_START and dt >= 0.6:
+                self._popup_menu()      # 标题栏长按 = 模式面板
+        elif z == "GRIP":
+            self.zone = None
+            self.drag_timer.stop()
+            self._save_geo()
+        elif z == "SCROLL":
+            self.spring.start()
+        dbg("t%d end zone=%s dist=%.0f dt=%.2f" % (pid, z, st["dist"], dt))
 
-    def _open_menu(self):
-        """点标题栏齿轮：打开触摸鼠标设置面板（和任务栏图标同一个）"""
-        self.open_settings()
+    # ---------- 独占触摸输入源 ----------
+    def _ext_ensure(self):
+        if getattr(self, "ext_q", None) is None:
+            from collections import deque
+            self.ext_q = deque()
+        if getattr(self, "ext_thr", None) is None:
+            self.ext_thr = threading.Thread(target=self._ext_reader, daemon=True)
+            self.ext_thr.start()
+        if getattr(self, "ext_timer", None) is None:
+            self.ext_timer = QTimer(self)
+            self.ext_timer.setInterval(8)
+            self.ext_timer.timeout.connect(self._ext_tick)
+        if not self.ext_timer.isActive():
+            self.ext_timer.start()
+
+    def _ext_reader(self):
+        while True:
+            try:
+                fd = os.open(TOUCH_FIFO, os.O_RDONLY)
+            except Exception:
+                time.sleep(0.4)
+                continue
+            buf = b""
+            while True:
+                try:
+                    chunk = os.read(fd, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    q = getattr(self, "ext_q", None)
+                    if q is not None:
+                        try:
+                            q.append(line.decode("utf-8", "ignore"))
+                        except Exception:
+                            pass
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+    def _ext_update(self, mv):
+        """根据配置决定是否改用独占触摸作为输入源。"""
+        want = mv and read_conf("EXCLUSIVE", "1") == "1" \
+            and (self.pad_on or not hasattr(self, "pad_on")) \
+            and not getattr(self, "locked", False)      # 锁屏一律交还触摸屏
+        if want == getattr(self, "ext_on", None):
+            return
+        self.ext_on = want
+        self._reset()                 # 换输入源时先放掉按着的键
+        q = getattr(self, "ext_q", None)
+        if q is not None:
+            q.clear()
+        if getattr(self, "ext_acc", None) is not None:
+            self.ext_acc.clear()
+        if want:
+            self._ext_ensure()
+        else:
+            t = getattr(self, "ext_timer", None)
+            if t is not None:
+                t.stop()
+        dbg("ext_on=%s" % want)
+
+    def _ext_tick(self):
+        if not getattr(self, "ext_on", False):
+            q = getattr(self, "ext_q", None)
+            if q:
+                q.clear()
+            return
+        q = getattr(self, "ext_q", None)
+        if not q:
+            return
+        ox = float(self.x())
+        oy = float(self.y())
+        batch = []
+        while q and len(batch) < 400:
+            try:
+                batch.append(q.popleft())
+            except IndexError:
+                break
+        for s in batch:
+            p = s.split()
+            if len(p) < 2:
+                continue
+            try:
+                kind = p[0]
+                pid = int(float(p[1]))
+            except ValueError:
+                continue
+            if kind == "e":
+                acc = getattr(self, "ext_acc", None)
+                if acc is not None:
+                    acc.discard(pid)
+                self._pt_end(pid)
+                continue
+            if len(p) < 4:
+                continue
+            try:
+                gx = float(p[2])
+                gy = float(p[3])
+            except ValueError:
+                continue
+            loc = QPointF(gx - ox, gy - oy)
+            acc = getattr(self, "ext_acc", None)
+            if acc is None:
+                self.ext_acc = set()
+                acc = self.ext_acc
+            if kind == "b":
+                if not (0 <= loc.x() <= self.width() and 0 <= loc.y() <= self.height()):
+                    continue                 # 窗口外的触摸不参与
+                acc.add(pid)
+                self._pt_new(_TP(pid, loc, QPointF(gx, gy)))
+            elif pid in acc:
+                self._pt_move(_TP(pid, loc, QPointF(gx, gy)))
+        self._flush_body()
+
+    def _flush_body(self):
+        body = [(k, st) for k, st in self.tp.items() if st["zone"] == "BODY"]
+        if not body:
+            self.two_last = None
+            self.two_n = 0
+            return
+        if len(body) == 1:
+            st = body[0][1]
+            bdx, bdy = st["dx"], st["dy"]
+            st["dx"] = st["dy"] = 0.0
+            if bdx or bdy:
+                self._push_move(bdx, bdy)
+            self.two_last = None
+            self.two_n = 1
+            return
+        cx = sum(st["last"].x() for _, st in body) / len(body)
+        cy = sum(st["last"].y() for _, st in body) / len(body)
+        if self.two_n != len(body) or self.two_last is None:
+            self.two_n = len(body)
+            self.two_last = QPointF(cx, cy)
+            for _, st in body:
+                st["dx"] = st["dy"] = 0.0
+            return
+        ddx = cx - self.two_last.x()
+        ddy = cy - self.two_last.y()
+        self.two_last = QPointF(cx, cy)
+        for _, st in body:
+            st["dx"] = st["dy"] = 0.0
+        self.two_v += ddy
+        self.two_h += ddx
+        while abs(self.two_v) >= self.two_unit:
+            step = int(self.two_v / self.two_unit)
+            self.two_v -= step * self.two_unit
+            self.m.wheel(-step)
+        while abs(self.two_h) >= self.two_unit:
+            step = int(self.two_h / self.two_unit)
+            self.two_h -= step * self.two_unit
+            self.m.wheel(step, True)
+
+    def _push_move(self, dx, dy):
+        # 手指位移先进目标池；真正吐给系统由 8ms 定时器分段完成。
+        # 触摸事件本身只有 ~40Hz（一次动 20 多像素），直接整块吐就是一顿一顿。
+        self.mvx += dx * self.sens
+        self.mvy += dy * self.sens
+        if not self.mv_timer.isActive():
+            self.mv_timer.start()
+
+    def _flush_move(self):
+        tx, ty = self.mvx, self.mvy
+        if abs(tx) < 1.0 and abs(ty) < 1.0:
+            self.mvx = self.mvy = 0.0
+            self.mv_timer.stop()
+            if tx or ty:
+                self.m.rel(tx, ty)
+            return
+        sx, sy = tx * 0.45, ty * 0.45       # 分 3~4 段吐完，输出约 125Hz
+        self.mvx -= sx
+        self.mvy -= sy
+        self.m.rel(sx, sy)
+
+    def event(self, e):
+        t = e.type()
+        T = e.Type
+        if not hasattr(self, "tp"):
+            self.held = {}
+            self.tp = {}
+            self.two_last = None
+            self.two_n = 0
+        if not getattr(self, "pad_on", True) and t in (T.TouchBegin, T.TouchUpdate,
+                                     T.TouchEnd, T.TouchCancel):
+            return True                      # 已禁用：不模拟，手指当普通触摸
+        if t == T.TouchCancel:
+            self._reset()
+            return True
+        if t not in (T.TouchBegin, T.TouchUpdate, T.TouchEnd):
+            return super().event(e)
+        pts = list(e.points())
+        for pt in pts:
+            if pt.id() not in self.tp and pt.state() != QEventPoint.State.Released:
+                self._pt_new(pt)
+        for pt in pts:
+            if pt.id() in self.tp and pt.state() == QEventPoint.State.Released:
+                self._pt_end(pt.id())
+        for pt in pts:
+            if pt.id() in self.tp and pt.state() in (QEventPoint.State.Pressed,
+                                                     QEventPoint.State.Updated,
+                                                     QEventPoint.State.Stationary):
+                self._pt_move(pt)
+        ids = [pt.id() for pt in pts]
+        for pid in [k for k in list(self.tp.keys()) if k not in ids]:
+            self._pt_end(pid)
+        self._flush_body()
+        return True
 
     # ---------- 任务栏图标 ----------
     def _tray_icon(self):
+        on = getattr(self, "pad_on", True)
         pm = QPixmap(64, 64)
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(QPen(QColor(236, 240, 250), 5))
-        p.setBrush(QColor(236, 240, 250, 34))
+        col = QColor(76, 194, 255) if on else QColor(140, 145, 155)
+        p.setPen(QPen(col, 5))
+        p.setBrush(QColor(col.red(), col.green(), col.blue(), 44 if on else 18))
         p.drawRoundedRect(QRectF(6, 12, 52, 40), 9, 9)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(236, 240, 250))
+        p.setBrush(QColor(col.red(), col.green(), col.blue(), 255 if on else 140))
         p.drawRoundedRect(QRectF(13, 43, 15, 6), 3, 3)
         p.drawRoundedRect(QRectF(36, 43, 15, 6), 3, 3)
+        if not on:
+            p.setPen(QPen(QColor(236, 240, 250, 235), 6))
+            p.drawLine(QPointF(15, 49), QPointF(49, 15))
         p.end()
         return QIcon(pm)
 
@@ -825,7 +1059,7 @@ class Pad(QWidget):
         self.mode_acts = {}
         self.mode_group = QActionGroup(m)
         self.mode_group.setExclusive(True)
-        for key, text in (("box", "触控板小窗"), ("pad", "全屏触控板"),
+        for key, text in (("box", "触控板"), ("pad", "全屏触控板"),
                           ("abs", "直指模式"), ("off", "关闭（普通触摸）")):
             a = QAction(text, m)
             a.setCheckable(True)
@@ -844,9 +1078,16 @@ class Pad(QWidget):
 
         m.aboutToShow.connect(self._sync_mode_checks)
         self._sync_mode_checks()
-        self.tray.setContextMenu(m)
+        # 托盘菜单只留「设置…」：长按/右键点它即进设置面板
+        tray_menu = QMenu()
+        a_set = QAction("设置…", tray_menu)
+        a_set.triggered.connect(self.open_settings)
+        tray_menu.addAction(a_set)
+
+        self.tray.setContextMenu(tray_menu)
         self.tray.activated.connect(self._tray_clicked)
         self.tray.show()
+        self._update_tray_tip()
 
     def _sync_mode_checks(self):
         """按 /etc/touch2mouse.conf 的 MODE 打勾：off 就是小窗（关掉时小窗进程已不在，
@@ -867,18 +1108,59 @@ class Pad(QWidget):
             dbg("sheet err %s" % e)
 
     def _tray_clicked(self, reason):
-        R = QSystemTrayIcon.ActivationReason
-        if reason == R.Context:
-            self._popup_menu()
+        """单击 = 启用/禁用触摸鼠标；长按（右键/Context）= 打开设置"""
+        # Qt6 经 DBus 送来的 reason 是 int，不能直接和枚举比较
+        r = int(getattr(reason, "value", reason))
+        if r in (1, 2, 4):          # Context / DoubleClick / MiddleClick -> 设置
+            self.open_settings()
             return
-        if reason in (R.Trigger, R.MiddleClick):
-            if not self.mode_visible:
-                # 全屏/直指模式下小窗是隐身的，单击直接给模式菜单，否则没入口切回来
-                self._popup_menu()
-            elif self.locked:
-                self._popup_menu()
-            else:
-                self.toggle_visible()
+        if r == 3:                  # Trigger -> 启用/禁用
+            self.toggle_enabled()
+
+    def _last_mode(self):
+        try:
+            v = open(LAST_MODE_FILE).read().strip()
+            if v in ("abs", "pad", "box"):
+                return v
+        except Exception:
+            pass
+        return "box"
+
+    def _write_state(self, v):
+        try:
+            with open(STATE_FILE, "w") as f:
+                f.write(v + "\n")
+        except Exception as e:
+            dbg("state write err %s" % e)
+
+    def toggle_enabled(self):
+        """单击：启用=回到小窗并模拟；禁用=不模拟（纯触摸）。图标全程常驻。"""
+        if self.pad_on:
+            self._write_state("off")
+            self.set_mode("off")            # 停引擎，MODE 归小窗
+        else:
+            self._write_state("on")
+            self.set_mode(self._last_mode())   # 恢复到上次选的模式（默认触控板）
+        self.pad_on = read_state() == "on"
+        self.mode_visible = read_mode() not in ("pad", "abs")
+        self._apply_vis()
+        self._update_tray_tip()
+
+    def _update_tray_tip(self):
+        m = read_mode()
+        if not self.pad_on:
+            t = "触摸鼠标：已禁用"
+        elif m == "abs":
+            t = "触摸鼠标：已启用·直指"
+        elif m == "pad":
+            t = "触摸鼠标：已启用·全屏触控板"
+        else:
+            t = "触摸鼠标：已启用·触控板"
+        try:
+            self.tray.setToolTip(t + "｜单击切换")
+            self.tray.setIcon(self._tray_icon())
+        except Exception:
+            pass
 
     def toggle_visible(self):
         self.user_hidden = not self.user_hidden
@@ -892,6 +1174,10 @@ class Pad(QWidget):
             subprocess.run(["sudo", "-n", SETSH, mode], timeout=15)
             dbg("set mode %s" % mode)
             self._sync_mode_checks()
+            self.pad_on = read_state() == "on" or read_mode() in ("pad", "abs")
+            self.mode_visible = read_mode() not in ("pad", "abs")
+            self._apply_vis()
+            self._update_tray_tip()
         except Exception as e:
             dbg("set mode err %s" % e)
 
@@ -1029,7 +1315,7 @@ class Pad(QWidget):
         p.setPen(QColor(208, 214, 230, 112))
         p.drawText(body.adjusted(0, 0, -(LANE_W + LANE_INSET), 0),
                    Qt.AlignmentFlag.AlignCenter,
-                   "滑动移动指针    轻点左键    双指滚动")
+                   "滑动移动指针    按住左右键拖选    双指滚动")
 
         # 右侧滚动滑块：拖动滚动，松手自动回中
         lane = self._lane_rect()

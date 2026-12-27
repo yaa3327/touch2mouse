@@ -6,9 +6,11 @@ TARGET_USER=${SUDO_USER:-$(logname 2>/dev/null || echo "")}
 PREFIX=/usr/local
 
 echo "==> 停服务"
-systemctl stop touch2mouse.service 2>/dev/null || true
-systemctl disable touch2mouse.service 2>/dev/null || true
-rm -f /etc/systemd/system/touch2mouse.service
+for u in touch2mouse touch2mouse-touchd touch2mouse-abs; do
+    systemctl stop "$u.service" 2>/dev/null || true
+    systemctl disable "$u.service" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$u.service"
+done
 systemctl daemon-reload
 
 if [ -n "$TARGET_USER" ]; then
@@ -25,7 +27,8 @@ rm -f /etc/sudoers.d/touch2mouse
 echo "==> 删文件"
 for f in touch2mouse.py touch2mouse-pad.py touch2mouse-pad-run.sh \
          touch2mouse-pad-geomd.py touch2mouse-abs.py touch2mouse-set.sh \
-         touch2mouse-run.sh touch2mouse-settings.py touch2mouse-menu.sh; do
+         touch2mouse-run.sh touch2mouse-settings.py touch2mouse-menu.sh \
+         touch2mouse-touchd.py; do
     rm -f "$PREFIX/bin/$f"
 done
 rm -rf "$PREFIX/share/touch2mouse"

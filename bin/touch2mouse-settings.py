@@ -28,11 +28,23 @@ def _find(name, sub=None):
 CONF = "/etc/touch2mouse.conf"
 SETSH = _find("touch2mouse-set.sh")
 GEO = os.path.expanduser("~/.config/touch2mouse-pad.json")
+STATE = os.path.expanduser("~/.config/touch2mouse.state")
 
 BG = "#23242c"
 FG = "#e6eaf5"
 DIM = "#9098ad"
 ACC = "#4d7ff0"
+
+
+def read_state():
+    """on=启用模拟 / off=已关闭（纯触摸）"""
+    try:
+        v = open(STATE).read().strip()
+        if v in ("on", "off"):
+            return v
+    except Exception:
+        pass
+    return "on"
 
 
 def read_conf(key, default=""):
@@ -103,6 +115,8 @@ class Win(QWidget):
             "padding:9px 6px;font-size:14px;color:%s;}"
             "QPushButton:hover{background:#393c50;}"
             "QPushButton:checked{background:%s;border:1px solid #7ba3ff;color:#fff;font-weight:600;}"
+            "QPushButton:disabled{background:#262832;border:1px solid #32353f;color:#6a717f;}"
+            "QPushButton:checked:disabled{background:#2c3140;border:1px solid #3a4050;color:#737e93;font-weight:600;}"
             "QSlider::groove:horizontal{height:6px;background:#3a3d4e;border-radius:3px;}"
             "QSlider::sub-page:horizontal{background:%s;border-radius:3px;}"
             "QSlider::handle:horizontal{width:20px;margin:-7px 0;border-radius:10px;}"
@@ -115,7 +129,7 @@ class Win(QWidget):
         row = QHBoxLayout()
         row.setSpacing(8)
         self.btns = {}
-        for key, text in (("box", "小窗"), ("pad", "全屏"), ("abs", "直指"), ("off", "关")):
+        for key, text in (("box", "触控板"), ("pad", "全屏"), ("abs", "直指"), ("off", "关")):
             b = QPushButton(text)
             b.setCheckable(True)
             b.setMinimumWidth(78)
@@ -131,9 +145,16 @@ class Win(QWidget):
         self.s_alpha.valueChanged.connect(self.apply_alpha)
         self.s_scroll.valueChanged.connect(self.apply_scroll)
 
+        bottom = QHBoxLayout()
+        bottom.setSpacing(10)
+        self.b_ex = QPushButton("独占触摸")
+        self.b_ex.setCheckable(True)
+        self.b_ex.clicked.connect(self.toggle_exclusive)
+        bottom.addWidget(self.b_ex)
         close = QPushButton("关闭面板")
         close.clicked.connect(self.close)
-        v.addWidget(close)
+        bottom.addWidget(close)
+        v.addLayout(bottom)
 
         self.sync()
         self.timer = QTimer(self)
@@ -155,16 +176,32 @@ class Win(QWidget):
         return s, row
 
     # ---- 状态同步 ----
+    def last_mode(self):
+        try:
+            v = open(os.path.expanduser("~/.config/touch2mouse.lastmode")).read().strip()
+            if v in ("abs", "pad", "box"):
+                return v
+        except Exception:
+            pass
+        return "box"
+
     def current_mode(self):
         m = read_conf("MODE", "off")
-        if m == "off" and pad_active():
-            return "box"
+        if m == "off":
+            return self.last_mode()      # MODE=off 即触控板小窗；关着时也回显上次模式
         return m
 
     def sync(self):
         m = self.current_mode()
         for k, b in self.btns.items():
+            if k == "off":               # 「关」是电源开关，由 state 单独决定
+                continue
             b.setChecked(k == m)
+        off = read_state() == "off"
+        self.btns["off"].setChecked(off)
+        self.btns["off"].setText("已禁用" if off else "已启用")
+        # 全屏/直指由引擎自己独占触摸，这个开关只对触控板小窗有意义
+        self.b_ex.setEnabled(m == "box")
         if not self.s_sens.isSliderDown():
             self.s_sens.blockSignals(True)
             self.s_sens.setValue(int(round(float(read_conf("SENS", "1.6")) * 10)))
@@ -178,9 +215,22 @@ class Win(QWidget):
             self.s_scroll.blockSignals(True)
             self.s_scroll.setValue(int(d.get("scroll", 18)))
             self.s_scroll.blockSignals(False)
+        self.b_ex.blockSignals(True)
+        self.b_ex.setChecked(read_conf("EXCLUSIVE", "1") == "1")
+        self.b_ex.blockSignals(False)
 
     # ---- 即时生效 ----
+    def toggle_exclusive(self):
+        v = "on" if self.b_ex.isChecked() else "off"
+        try:
+            subprocess.run(["sudo", "-n", SETSH, "exclusive", v], timeout=15)
+        except Exception:
+            pass
+        QTimer.singleShot(600, self.sync)
+
     def set_mode(self, mode):
+        if mode == "off" and read_state() == "off":
+            mode = self.last_mode()      # 已经是关，再点一下就是开（回到上次模式）
         try:
             subprocess.run(["sudo", "-n", SETSH, mode], timeout=15)
         except Exception:
