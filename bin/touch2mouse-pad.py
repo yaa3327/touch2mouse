@@ -351,6 +351,9 @@ class ModeSheet(QWidget):
         return None
 
     def touchEvent(self, ev):
+        if self._tip_muted:
+            self._tip_muted = False
+            self._update_tray_tip()
         et = ev.type()
         if et == QEvent.Type.TouchBegin:
             pts = ev.points()
@@ -660,8 +663,8 @@ class Pad(QWidget):
             was_on = self.pad_on
             self.pad_on = on
             dbg("pad_on=%s" % on)
-            if on and not was_on and self._ticked:
-                # 刚被启用（设置面板/脚本路径）：指针多半压在托盘图标上，收回正中
+            if (not on) and was_on and self._ticked:
+                # 刚被禁用（设置面板/脚本路径）：指针压在托盘图标上的话，收回正中
                 self._recenter_pointer()
             self.update()
             self._update_tray_tip()
@@ -1187,15 +1190,12 @@ class Pad(QWidget):
             self.tray.setToolTip("")
         except Exception:
             pass
-        if self.pad_on:
-            # 启用：指针回到屏幕正中，"鼠标出来了"
-            self._tip_muted = False
+        # 提示文案先清掉，等下次碰到触控板再恢复，免得 Plasma 的悬停条挂死在图标上
+        self._tip_muted = True
+        if not self.pad_on:
+            # 禁用瞬间把指针收回屏幕正中：指针离开托盘图标，悬停条自然就没了
             self._recenter_pointer()
-            QTimer.singleShot(1500, self._update_tray_tip)
-        else:
-            # 禁用：不动指针（一挪光标就一直亮着直到手碰屏幕），提示文案保持空，
-            # 等下次启用再恢复，避免 Plasma 的悬停条挂死在图标上
-            self._tip_muted = True
+        QTimer.singleShot(1500, self._update_tray_tip)
 
     def _recenter_pointer(self):
         """把指针收回屏幕正中：用常驻绝对设备直接给坐标，一步到位。
@@ -1258,11 +1258,9 @@ class Pad(QWidget):
             t = "触摸鼠标：已启用·全屏触控板"
         else:
             t = "触摸鼠标：已启用·触控板"
-        if self.pad_on:
-            self._tip_muted = False
         try:
-            if self._tip_muted and not self.pad_on:
-                self.tray.setToolTip("")      # 禁用后别再让悬停条挂回图标上
+            if self._tip_muted:
+                self.tray.setToolTip("")      # 刚点过托盘：别再让悬停条挂回图标上
             else:
                 self.tray.setToolTip(t + "｜单击切换")
             self.tray.setIcon(self._tray_icon())
