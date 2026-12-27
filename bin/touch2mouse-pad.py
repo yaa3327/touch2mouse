@@ -24,12 +24,16 @@ gc.disable()      # 关掉周期性 GC 停顿
 gc.freeze()
 
 EV_SYN, EV_KEY, EV_REL = 0, 1, 2
+EV_ABS = 3
+ABS_X, ABS_Y = 0x00, 0x01
 REL_X, REL_Y, REL_HWHEEL, REL_WHEEL = 0, 1, 6, 8
 BTN_LEFT, BTN_RIGHT = 0x110, 0x111
 UI_DEV_CREATE = 0x5501
 UI_SET_EVBIT = 0x40045564
 UI_SET_KEYBIT = 0x40045565
 UI_SET_RELBIT = 0x40045566
+UI_SET_ABSBIT = 0x40045567
+UI_ABS_SETUP = 0x401C5504
 UI_DEV_SETUP = 0x405C5503
 INPUT_EVENT = struct.Struct("llHHi")
 
@@ -102,6 +106,47 @@ def dbg(msg):
             f.write("%.3f %s\n" % (time.time(), msg))
     except Exception:
         pass
+
+
+class WarpPointer:
+    """常驻的绝对坐标 uinput 指针，只用来把光标摆到指定坐标。
+
+    ABS_X/ABS_Y（0..32767）+ BTN_LEFT 的设备，libinput/合成器会当成外接绝对鼠标，
+    事件里的坐标就是屏幕坐标，指针直接被摆过去——虚拟机的「鼠标无缝模式」用的
+    就是这套。相对设备只能推、算不出落点，所以回中要靠它。
+    """
+
+    def __init__(self):
+        fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        for ev in (EV_SYN, EV_KEY, EV_ABS):
+            fcntl.ioctl(fd, UI_SET_EVBIT, ev)
+        fcntl.ioctl(fd, UI_SET_KEYBIT, BTN_LEFT)
+        for code in (ABS_X, ABS_Y):
+            fcntl.ioctl(fd, UI_SET_ABSBIT, code)
+            info = struct.pack("iiiiii", 0, 0, 32767, 0, 0, 0)
+            fcntl.ioctl(fd, UI_ABS_SETUP, struct.pack("H2x", code) + info)
+        name = b"touch2mouse warp"
+        setup = (struct.pack("HHHH", 3, 0x1234, 0x567A, 1)
+                 + name[:79].ljust(80, b"\0") + struct.pack("I", 0))
+        fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        time.sleep(0.3)
+        self.fd = fd
+
+    def warp(self, lx, ly, sw, sh):
+        ax = int(round(float(lx) / float(sw) * 32767))
+        ay = int(round(float(ly) / float(sh) * 32767))
+        # 内核/合成器会把「和上次上报值一样」的绝对坐标当重复事件丢掉，
+        # 所以先发一个相邻的临时值，再发目标值——第二次一定要变化。
+        if getattr(self, "_last", None) == (ax, ay):
+            px = ax - 1 if ax > 0 else ax + 1
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_ABS, ABS_X, px))
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_ABS, ABS_Y, ay))
+            os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_SYN, 0, 0))
+        os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_ABS, ABS_X, ax))
+        os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_ABS, ABS_Y, ay))
+        os.write(self.fd, INPUT_EVENT.pack(0, 0, EV_SYN, 0, 0))
+        self._last = (ax, ay)
 
 
 class Mouse:
@@ -374,6 +419,11 @@ class Pad(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMinimumSize(MIN_W, MIN_H)
         self.m = mouse
+        try:
+            self.wp = WarpPointer()
+        except Exception as e:
+            self.wp = None
+            dbg("warp dev init err %s" % e)
         self._ticked = False
         self.mvx = 0.0
         self.mvy = 0.0
@@ -1140,20 +1190,25 @@ class Pad(QWidget):
         QTimer.singleShot(1500, self._update_tray_tip)
 
     def _recenter_pointer(self):
-        """把指针收回屏幕正中。
+        """把指针收回屏幕正中：用常驻绝对设备直接给坐标，一步到位。
 
-        相对注入不知道当前坐标，所以先把指针硬顶到左上角（越界会被合成器钳在
-        边角），再精确推半屏——结果与起点无关。点完托盘图标后指针留在图标上，
-        Plasma 的悬停提示就一直挂着，看着像“鼠标隐藏了”，实际是没移动过。"""
+        相对设备只能「推」、算不出落点；绝对设备要是没建成，才退回
+        「顶角 + 推半屏」的相对注入老办法（两次 rel 必须隔一帧发）。
+        """
         try:
             sw, sh = [int(v) for v in read_conf("SCREEN", "1440x900").lower().split("x")]
         except Exception:
             sw, sh = 1440, 900
+        if self.wp is not None:
+            try:
+                self.wp.warp(sw / 2.0, sh / 2.0, sw, sh)
+                return
+            except Exception:
+                pass
         try:
             self.m.rel(-5000.0, -5000.0)      # 顶到左上角（越界被钳住）
         except Exception:
             return
-        # 必须隔一帧再推：同一次 flush 里两个 rel 会被合成器合并成净位移
         QTimer.singleShot(60, lambda: self.m.rel(sw / 2.0, sh / 2.0))
 
     def _last_mode(self):
