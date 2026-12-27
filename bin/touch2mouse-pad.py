@@ -26,6 +26,9 @@ gc.freeze()
 EV_SYN, EV_KEY, EV_REL = 0, 1, 2
 EV_ABS = 3
 ABS_X, ABS_Y = 0x00, 0x01
+ABS_MT_SLOT, ABS_MT_TRACKING_ID = 0x2f, 0x39
+ABS_MT_POSITION_X, ABS_MT_POSITION_Y = 0x35, 0x36
+BTN_TOUCH = 0x14a
 REL_X, REL_Y, REL_HWHEEL, REL_WHEEL = 0, 1, 6, 8
 BTN_LEFT, BTN_RIGHT = 0x110, 0x111
 UI_DEV_CREATE = 0x5501
@@ -106,6 +109,55 @@ def dbg(msg):
             f.write("%.3f %s\n" % (time.time(), msg))
     except Exception:
         pass
+
+
+class TouchHider:
+    """往系统里点一下屏幕角落的触摸，好让合成器把光标藏起来。
+
+    KWin 没有对外暴露「隐藏光标」的接口，它只在收到触摸事件时隐藏光标
+    （指针一动又显示）。所以禁用时补一次极短的角落轻触：光靠手指碰屏幕
+    才能藏起来的话，用户得自己去点一下，体验就是「光标一直亮着」。
+    """
+
+    def __init__(self):
+        fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        for ev in (EV_SYN, EV_KEY, EV_ABS):
+            fcntl.ioctl(fd, UI_SET_EVBIT, ev)
+        fcntl.ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH)
+        for code in (ABS_MT_SLOT, ABS_MT_TRACKING_ID,
+                     ABS_MT_POSITION_X, ABS_MT_POSITION_Y):
+            fcntl.ioctl(fd, UI_SET_ABSBIT, code)
+            lo, hi = (0, 9) if code == ABS_MT_SLOT else (0, 32767)
+            info = struct.pack("iiiiii", 0, lo, hi, 0, 0, 0)
+            fcntl.ioctl(fd, UI_ABS_SETUP, struct.pack("H2x", code) + info)
+        name = b"touch2mouse hide"
+        setup = (struct.pack("HHHH", 3, 0x1234, 0x567C, 1)
+                 + name[:79].ljust(80, b"\0") + struct.pack("I", 0))
+        fcntl.ioctl(fd, UI_DEV_SETUP, setup)
+        fcntl.ioctl(fd, UI_DEV_CREATE)
+        time.sleep(0.3)
+        self.fd = fd
+        self._tid = 100
+
+    def _e(self, etype, code, value):
+        os.write(self.fd, INPUT_EVENT.pack(0, 0, etype, code, value))
+
+    def tap_corner(self, sw, sh):
+        """左上角 (2,2) 轻触一下：那片是空桌面，不会点到图标或窗口。"""
+        x = int(round(2.0 / float(sw) * 32767))
+        y = int(round(2.0 / float(sh) * 32767))
+        self._tid += 1
+        tid = self._tid
+        self._e(EV_ABS, ABS_MT_SLOT, 0)
+        self._e(EV_ABS, ABS_MT_TRACKING_ID, tid)
+        self._e(EV_ABS, ABS_MT_POSITION_X, x)
+        self._e(EV_ABS, ABS_MT_POSITION_Y, y)
+        self._e(EV_KEY, BTN_TOUCH, 1)
+        self._e(EV_SYN, 0, 0)
+        time.sleep(0.03)
+        self._e(EV_ABS, ABS_MT_TRACKING_ID, -1)
+        self._e(EV_KEY, BTN_TOUCH, 0)
+        self._e(EV_SYN, 0, 0)
 
 
 class WarpPointer:
@@ -428,6 +480,11 @@ class Pad(QWidget):
         except Exception as e:
             self.wp = None
             dbg("warp dev init err %s" % e)
+        try:
+            self.tp = TouchHider()
+        except Exception as e:
+            self.tp = None
+            dbg("hide dev init err %s" % e)
         self._ticked = False
         self.mvx = 0.0
         self.mvy = 0.0
@@ -666,6 +723,7 @@ class Pad(QWidget):
             if (not on) and was_on and self._ticked:
                 # 刚被禁用（设置面板/脚本路径）：指针压在托盘图标上的话，收回正中
                 self._recenter_pointer()
+                self._hide_cursor()
             self.update()
             self._update_tray_tip()
         if mv != self.mode_visible:
@@ -1195,7 +1253,21 @@ class Pad(QWidget):
         if not self.pad_on:
             # 禁用瞬间把指针收回屏幕正中：指针离开托盘图标，悬停条自然就没了
             self._recenter_pointer()
+            self._hide_cursor()
         QTimer.singleShot(1500, self._update_tray_tip)
+
+    def _hide_cursor(self):
+        """补一次角落轻触，让合成器立刻把光标藏起来（它只在触摸时隐藏光标）。"""
+        if self.tp is None:
+            return
+        try:
+            sw, sh = [int(v) for v in read_conf("SCREEN", "1440x900").lower().split("x")]
+        except Exception:
+            sw, sh = 1440, 900
+        try:
+            self.tp.tap_corner(sw, sh)
+        except Exception:
+            pass
 
     def _recenter_pointer(self):
         """把指针收回屏幕正中：用常驻绝对设备直接给坐标，一步到位。
