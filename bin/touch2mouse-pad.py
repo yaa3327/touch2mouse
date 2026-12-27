@@ -419,6 +419,7 @@ class Pad(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMinimumSize(MIN_W, MIN_H)
         self.m = mouse
+        self._tip_muted = False
         try:
             self.wp = WarpPointer()
         except Exception as e:
@@ -1186,8 +1187,15 @@ class Pad(QWidget):
             self.tray.setToolTip("")
         except Exception:
             pass
-        self._recenter_pointer()
-        QTimer.singleShot(1500, self._update_tray_tip)
+        if self.pad_on:
+            # 启用：指针回到屏幕正中，"鼠标出来了"
+            self._tip_muted = False
+            self._recenter_pointer()
+            QTimer.singleShot(1500, self._update_tray_tip)
+        else:
+            # 禁用：不动指针（一挪光标就一直亮着直到手碰屏幕），提示文案保持空，
+            # 等下次启用再恢复，避免 Plasma 的悬停条挂死在图标上
+            self._tip_muted = True
 
     def _recenter_pointer(self):
         """把指针收回屏幕正中：用常驻绝对设备直接给坐标，一步到位。
@@ -1250,8 +1258,13 @@ class Pad(QWidget):
             t = "触摸鼠标：已启用·全屏触控板"
         else:
             t = "触摸鼠标：已启用·触控板"
+        if self.pad_on:
+            self._tip_muted = False
         try:
-            self.tray.setToolTip(t + "｜单击切换")
+            if self._tip_muted and not self.pad_on:
+                self.tray.setToolTip("")      # 禁用后别再让悬停条挂回图标上
+            else:
+                self.tray.setToolTip(t + "｜单击切换")
             self.tray.setIcon(self._tray_icon())
         except Exception:
             pass
